@@ -1,0 +1,6 @@
+[theme]
+primaryColor = "#147D82"
+font = "sans serif"
+
+[server]
+maxUploadSize = 5
