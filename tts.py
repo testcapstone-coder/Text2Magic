@@ -9,7 +9,7 @@ import numpy as np
 
 MODEL_ID = "hexgrad/Kokoro-82M"
 SAMPLE_RATE = 24_000
-MAX_CHARS = 5_000
+MAX_CHARS = 25_000
 
 # Official Kokoro v1.0 voice identifiers, grouped by pipeline language.
 LANGUAGES = {

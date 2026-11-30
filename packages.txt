@@ -1,2 +1,5 @@
 espeak-ng
 libespeak-ng1
+tesseract-ocr
+tesseract-ocr-eng
+tesseract-ocr-fra

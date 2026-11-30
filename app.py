@@ -2,6 +2,7 @@
 import logging
 import time
 import streamlit as st
+from documents import extract_document, MAX_PAGES
 from tts import LANGUAGES, SAMPLES, MAX_CHARS, MODEL_ID, SpeechEngine, voice_label
 
 st.set_page_config(page_title='Text2Magic | AI Voice Studio', page_icon='🎙️', layout='wide')
@@ -17,7 +18,7 @@ st.markdown('''<style>
 .hero h1 {font-size: clamp(2rem, 5vw, 3.2rem); margin: .15rem 0; color:#fff; letter-spacing:-1.5px; padding:0;}
 .hero p {color:#d9eff5; font-size:1.07rem; margin:.5rem 0 0;}
 .eyebrow {font-size:.75rem; font-weight:700; letter-spacing:2px; color:#a5e7e4;}
-</style><div class="hero"><div class="eyebrow">AI VOICE STUDIO</div><h1>🎙️ Text2Magic</h1><p>Give your words a voice. Turn any text into natural-sounding audio, in seconds or minutes depending on length.</p></div>''', unsafe_allow_html=True)
+</style><div class="hero"><div class="eyebrow">AI VOICE STUDIO</div><h1>🎙️ Text2Magic</h1><p>Give your words a voice. Turn text, PDF and Word documents into natural-sounding audio, in seconds or minutes depending on length.</p></div>''', unsafe_allow_html=True)
 
 with st.sidebar:
     st.header('Voice settings')
@@ -51,21 +52,57 @@ if 'script' not in st.session_state:
 
 def load_example():
     st.session_state.script = SAMPLES[code]
+    st.session_state.pop('extraction_info', None)
 
 def clear_text():
     st.session_state.script = ''
+    st.session_state.pop('extraction_info', None)
     st.session_state.pop('audio_result', None)
 
 left, right = st.columns([1.3, 1], gap='large')
 with left:
-    st.subheader('01 · Your text')
+    st.subheader('01 · Your source')
+    source = st.radio('Input format', ['Paste text', 'PDF / Word'], horizontal=True)
+    if source == 'PDF / Word':
+        uploaded = st.file_uploader('Upload your document', type=['pdf', 'docx'], help='PDF or Word .docx, up to 20 MB.')
+        options = {}
+        if uploaded and uploaded.name.lower().endswith('.pdf'):
+            with st.expander('Document reading options', expanded=True):
+                options['remove_furniture'] = st.checkbox('Remove page numbers and recurring headers / footers', value=True)
+                options['start'] = int(st.number_input('First page', min_value=1, value=1, step=1))
+                options['end'] = int(st.number_input('Last page (0 = end of document)', min_value=0, value=0, step=1)) or None
+                options['ocr'] = st.checkbox('Use OCR on scanned pages', value=False)
+                if options['ocr']:
+                    options['ocr_language'] = st.selectbox('OCR language', ['eng', 'fra', 'eng+fra'], format_func=lambda x: {'eng':'English','fra':'French','eng+fra':'English + French'}[x])
+                st.caption(f'Up to {MAX_PAGES} pages per extraction. Complex layouts may need manual editing.')
+        if uploaded and st.button('Extract & clean document', type='secondary', use_container_width=True):
+            try:
+                with st.spinner('Extracting readable text…'):
+                    extracted = extract_document(uploaded.getvalue(), uploaded.name, **options)
+                st.session_state.script = extracted.text
+                st.session_state.pop('audio_result', None)
+                st.session_state['extraction_info'] = (uploaded.name, extracted.removed, extracted.warnings)
+            except Exception as exc:
+                logger.exception('Document extraction failed')
+                st.error(str(exc) if isinstance(exc, ValueError) else 'Could not read this document. Check that it is valid and not password-protected.')
+        if st.session_state.get('extraction_info'):
+            name, removed, warnings = st.session_state.extraction_info
+            st.success(f'Last extracted: {name} · {removed} PDF margin lines removed.')
+            for warning in warnings:
+                st.warning(warning)
+        st.caption('Review the extracted text below before generating audio. Word headers and footers are excluded by default.')
+    st.markdown('**Narration text · editable preview**')
     b1, b2 = st.columns(2)
     b1.button('Load example', on_click=load_example, use_container_width=True)
     b2.button('Clear text', on_click=clear_text, use_container_width=True)
-    script = st.text_area('Text to narrate', key='script', height=290, max_chars=MAX_CHARS,
+    script = st.text_area('Text to narrate', key='script', height=340,
                           placeholder='Paste an article, a story, a speech or your study notes here…')
     st.caption(f'{len(script):,} / {MAX_CHARS:,} characters · {len(script.split()):,} whitespace-separated words')
-    generate = st.button('🎙️ Generate audio', type='primary', use_container_width=True, disabled=not script.strip())
+    if len(script) > MAX_CHARS:
+        st.warning(f'This text exceeds the {MAX_CHARS:,}-character audio limit. Edit it or extract a smaller page range. No text has been truncated.')
+    if script.strip():
+        st.download_button('Download cleaned text', script.encode('utf-8'), file_name='text2magic_narration.txt', mime='text/plain', use_container_width=True)
+    generate = st.button('🎙️ Generate audio', type='primary', use_container_width=True, disabled=not script.strip() or len(script) > MAX_CHARS)
     st.caption('First use downloads model weights. Long text can take several minutes on shared CPUs.')
 
 if generate:
@@ -109,7 +146,7 @@ with right:
     else:
         with st.container(border=True):
             st.markdown('### Your words, brought to life')
-            st.write('Enter text, choose a narrator and generate your audio. Listen here or save it for later.')
+            st.write('Paste text or upload a document, choose a narrator and generate your audio. Listen here or save it for later.')
             st.caption('Try a voice preview in the sidebar before generating.')
     with st.expander('About the model and privacy'):
         st.write(f'Open-weight Hugging Face model: {MODEL_ID}. Inference runs on the server hosting this application; no paid speech API is called. Text and audio are kept in the current session rather than deliberately written to disk by the app. Avoid sensitive text when using a public hosted app.')
