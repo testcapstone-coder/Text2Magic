@@ -31,7 +31,7 @@ st.markdown('''<style>
 .hero h1 {font-size: clamp(2rem, 5vw, 3.2rem); margin: .15rem 0; color:#fff; letter-spacing:-1.5px; padding:0;}
 .hero p {color:#d9eff5; font-size:1.07rem; margin:.5rem 0 0;}
 .eyebrow {font-size:.75rem; font-weight:700; letter-spacing:2px; color:#a5e7e4;}
-</style><div class="hero"><div class="eyebrow">AI DOCUMENT & PODCAST STUDIO · V4</div><h1>🎙️ Text2Magic</h1><p>Listen to the original, get an executive briefing, or explore a two-voice AI podcast.</p></div>''', unsafe_allow_html=True)
+</style><div class="hero"><div class="eyebrow">AI DOCUMENT & PODCAST STUDIO · V4.1</div><h1>🎙️ Text2Magic</h1><p>Listen to the original, get an executive briefing, or explore a two-voice AI podcast.</p></div>''', unsafe_allow_html=True)
 
 mode = st.radio('Listening mode', MODES, horizontal=True, help='Full narration preserves your text. AI modes generate a new script from it.')
 mode_descriptions = {
@@ -111,7 +111,7 @@ with st.sidebar:
         else:
             st.markdown('[Get a Groq API key](https://console.groq.com/keys)' if provider == 'Groq' else '[Get an OpenAI API key](https://platform.openai.com/api-keys)')
         minutes = st.select_slider('Target listening time (minutes)', options=[3, 5, 10], value=5)
-        consent = st.checkbox(f'I agree to send the source text to {provider} to generate the script.', key=f'consent_{provider}')
+        st.caption('Confirm consent in section 02, directly above Create AI script.')
         st.caption('Hugging Face ZeroGPU has queues and usage quotas. Other providers may charge. Audio synthesis stays on the Streamlit host.')
 
 if 'script' not in st.session_state:
@@ -179,8 +179,23 @@ with left:
     draft_ready = mode == MODES[0]
     if mode != MODES[0]:
         st.subheader('02 · Prepare your AI script')
-        if st.button('Create AI script', type='secondary', use_container_width=True,
-                     disabled=not (valid_source and api_key and model.strip() and consent)):
+        st.caption(f'Script engine: {provider} · ' + ('Token configured' if api_key else 'Token missing'))
+        consent = st.checkbox(f'I agree to send the source text to {provider} to generate the script.', key=f'consent_{provider}')
+        blockers = []
+        if not script.strip():
+            blockers.append('Enter or extract your source text.')
+        elif len(script) > MAX_CHARS:
+            blockers.append(f'Reduce the source to {MAX_CHARS:,} characters or fewer.')
+        if not api_key:
+            blockers.append('Add a token in the sidebar or configure the provider key in Streamlit Secrets.')
+        if not model or not model.strip():
+            blockers.append('Configure the model or Hugging Face Space in the sidebar.')
+        if not consent:
+            blockers.append('Tick the consent checkbox above.')
+        for blocker in blockers:
+            st.warning(blocker)
+        if st.button('Create AI script', type='primary', use_container_width=True,
+                     disabled=bool(blockers)):
             try:
                 with st.spinner('Writing a source-grounded listening script…'):
                     draft = generate_script(script, mode, language, minutes, provider, model, api_key)
