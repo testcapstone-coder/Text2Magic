@@ -6,10 +6,20 @@ import time
 import streamlit as st
 from documents import extract_document, MAX_PAGES
 from tts import LANGUAGES, SAMPLES, MAX_CHARS, MODEL_ID, SpeechEngine, voice_label, generate_dialogue
-from scripts import MODES, PROVIDERS, generate_script, parse_podcast
+from scripts import (MODES, PROVIDERS, HF_PROVIDER, HF_SPACE_ID, HF_MODEL,
+                     generate_script, parse_podcast, test_hf_connection)
 
 st.set_page_config(page_title='Text2Magic | AI Voice Studio', page_icon='🎙️', layout='wide')
 logger = logging.getLogger(__name__)
+
+def setting(name, default=''):
+    value = os.environ.get(name, default)
+    try:
+        value = st.secrets.get(name, value)
+    except (FileNotFoundError, KeyError):
+        pass
+    return str(value or '').strip()
+
 
 @st.cache_resource(show_spinner=False)
 def get_engine():
@@ -21,7 +31,7 @@ st.markdown('''<style>
 .hero h1 {font-size: clamp(2rem, 5vw, 3.2rem); margin: .15rem 0; color:#fff; letter-spacing:-1.5px; padding:0;}
 .hero p {color:#d9eff5; font-size:1.07rem; margin:.5rem 0 0;}
 .eyebrow {font-size:.75rem; font-weight:700; letter-spacing:2px; color:#a5e7e4;}
-</style><div class="hero"><div class="eyebrow">AI DOCUMENT & VOICE STUDIO · V3</div><h1>🎙️ Text2Magic</h1><p>Listen to the original, get an executive briefing, or explore a two-voice AI podcast.</p></div>''', unsafe_allow_html=True)
+</style><div class="hero"><div class="eyebrow">AI DOCUMENT & PODCAST STUDIO · V4</div><h1>🎙️ Text2Magic</h1><p>Listen to the original, get an executive briefing, or explore a two-voice AI podcast.</p></div>''', unsafe_allow_html=True)
 
 mode = st.radio('Listening mode', MODES, horizontal=True, help='Full narration preserves your text. AI modes generate a new script from it.')
 mode_descriptions = {
@@ -72,20 +82,37 @@ with st.sidebar:
         st.header('AI script settings')
         provider = st.selectbox('Script provider', list(PROVIDERS))
         _, default_model, secret_name = PROVIDERS[provider]
-        model = st.text_input('Model ID', value=default_model, key=f'model_{provider}')
-        configured_key = os.environ.get(secret_name, '')
-        try:
-            configured_key = st.secrets.get(secret_name, configured_key)
-        except (FileNotFoundError, KeyError):
-            pass
-        user_key = st.text_input(f'{provider} API key', type='password', key=f'key_{provider}',
-                                 help='Use your own key. It is held in the session, not written to files by this app.')
-        api_key = user_key.strip() or str(configured_key).strip()
-        st.caption('Using your key.' if user_key.strip() else ('Using the app owner’s configured key.' if api_key else 'Enter an API key to create AI scripts.'))
-        st.markdown('[Get a Groq API key](https://console.groq.com/keys)' if provider == 'Groq' else '[Get an OpenAI API key](https://platform.openai.com/api-keys)')
+        if provider == HF_PROVIDER:
+            model = setting('HF_SPACE_ID', HF_SPACE_ID) or HF_SPACE_ID
+            st.caption(f'Model: {HF_MODEL}')
+            st.caption(f'Space: {model} · /generate_script')
+            configured_key = (setting('HF_TOKEN') or setting('HUGGINGFACEHUB_API_TOKEN')
+                              or setting('HUGGINGFACE_API_TOKEN') or setting('HF_API_TOKEN')
+                              or setting('HUGGINGFACE_TOKEN'))
+        else:
+            model = st.text_input('Model ID', value=default_model, key=f'model_{provider}')
+            configured_key = setting(secret_name)
+        user_key = st.text_input(f'{provider} token / API key', type='password', key=f'key_{provider}',
+                                 help='Optional override if the owner has already configured a key. Not deliberately written to files.')
+        api_key = user_key.strip() or configured_key
+        st.caption('Using your key.' if user_key.strip() else ('Using the app owner’s configured key.' if api_key else 'Enter a token or API key to create AI scripts.'))
+        if configured_key and not user_key.strip():
+            st.warning('Requests use the app owner’s quota. Keep this deployment private or use your own token on a public app.')
+        if provider == HF_PROVIDER:
+            st.markdown('[Hugging Face access tokens](https://huggingface.co/settings/tokens)')
+            if st.button('Test Hugging Face connection', disabled=not api_key, use_container_width=True,
+                         help='Runs a tiny synthetic inference test; no document is sent. May use GPU quota.'):
+                try:
+                    with st.spinner('Testing the Space with a short synthetic prompt…'):
+                        test_hf_connection(model, api_key)
+                    st.success('Connection and Qwen inference successful.')
+                except ValueError as exc:
+                    st.error(str(exc))
+        else:
+            st.markdown('[Get a Groq API key](https://console.groq.com/keys)' if provider == 'Groq' else '[Get an OpenAI API key](https://platform.openai.com/api-keys)')
         minutes = st.select_slider('Target listening time (minutes)', options=[3, 5, 10], value=5)
         consent = st.checkbox(f'I agree to send the source text to {provider} to generate the script.', key=f'consent_{provider}')
-        st.caption('Provider charges, quotas and privacy policies apply. Audio synthesis remains on the hosting server.')
+        st.caption('Hugging Face ZeroGPU has queues and usage quotas. Other providers may charge. Audio synthesis stays on the Streamlit host.')
 
 if 'script' not in st.session_state:
     st.session_state.script = ''
@@ -163,7 +190,7 @@ with left:
             except ValueError as exc:
                 st.error(str(exc))
             except Exception:
-                logger.exception('Script generation failed')
+                logger.error('Script generation failed; inspect provider status')
                 st.error('AI script generation failed. Check provider settings and retry.')
         draft_ready = st.session_state.get('ai_draft_meta') == current_meta
         if draft_ready:

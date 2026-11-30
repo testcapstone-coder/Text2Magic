@@ -1,9 +1,16 @@
 """Cloud LLM script generation, with strict two-speaker transcript validation."""
 import re
+import json
+import time
 import requests
 from tts import MAX_CHARS
 
+HF_PROVIDER = "Hugging Face (Qwen)"
+HF_SPACE_ID = "2610gnam05/text2audio-llm"
+HF_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+
 PROVIDERS = {
+    HF_PROVIDER: (None, HF_SPACE_ID, "HF_TOKEN"),
     'Groq': ('https://api.groq.com/openai/v1/chat/completions', 'openai/gpt-oss-20b', 'GROQ_API_KEY'),
     'OpenAI': ('https://api.openai.com/v1/chat/completions', 'gpt-4.1-mini', 'OPENAI_API_KEY'),
 }
@@ -34,6 +41,93 @@ def parse_podcast(script):
     return turns
 
 
+def hf_endpoint(space_id):
+    # Only accept Space IDs, not arbitrary URLs; never forward credentials elsewhere.
+    space_id = space_id.strip()
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,62}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}', space_id):
+        raise ValueError('HF_SPACE_ID must be an owner/space-name identifier, not a URL.')
+    slug = re.sub(r'[^a-z0-9-]', '-', space_id.lower())
+    return f'https://{slug}.hf.space/gradio_api/call/generate_script'
+
+
+def _hf_status(response):
+    if response.status_code != 200:
+        hints = {401: 'Check the HF token.', 403: 'Check Space access and token permissions.',
+                 404: 'Check HF_SPACE_ID and the /generate_script API endpoint.',
+                 429: 'ZeroGPU quota or rate limit reached.',
+                 503: 'The Space may be sleeping, building or unavailable; open its App tab and retry.'}
+        raise ValueError(f'Hugging Face returned HTTP {response.status_code}. '
+                         + hints.get(response.status_code, 'Check Space status and retry.'))
+
+
+def _hf_sse(lines, deadline):
+    event, data = '', []
+    for line in lines:
+        if time.monotonic() > deadline:
+            raise ValueError('Hugging Face generation timed out. Try a shorter duration.')
+        if isinstance(line, bytes):
+            line = line.decode('utf-8')
+        if line.startswith('event:'):
+            event = line[6:].strip()
+        elif line.startswith('data:'):
+            data.append(line[5:].lstrip())
+        elif not line:
+            if event == 'error':
+                raise ValueError('The Hugging Face Space reported an inference error. Check its logs, GPU quota and output length.')
+            if event == 'complete':
+                try:
+                    result = json.loads('\n'.join(data))
+                    if not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], str):
+                        raise ValueError
+                    return result[0].strip()
+                except (TypeError, ValueError):
+                    raise ValueError('The Space returned an unexpected output. Check the API signature.') from None
+            event, data = '', []
+    raise ValueError('The Space closed the stream before returning a script. Check logs and retry.')
+
+
+def generate_with_huggingface(system_prompt, user_prompt, max_tokens, space_id, token):
+    """Gradio queued REST API: POST for event ID, GET for SSE completion.
+
+    Avoids installing gradio-client 2.x alongside Kokoro's Transformers 4.x.
+    No automatic retries: repeated requests can consume additional GPU quota.
+    """
+    if not token.strip():
+        raise ValueError('Provide a Hugging Face token with access to the Space.')
+    endpoint = hf_endpoint(space_id)
+    max_tokens = max(128, min(int(max_tokens), 3000))
+    headers = {'Authorization': 'Bearer ' + token.strip()}
+    try:
+        response = requests.post(endpoint, json={'data': [system_prompt, user_prompt, max_tokens]},
+                                 headers=headers, timeout=(15, 90), allow_redirects=False)
+        _hf_status(response)
+        try:
+            event_id = response.json()['event_id']
+            if not isinstance(event_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', event_id):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise ValueError('The Space did not return a valid Gradio event ID.') from None
+        with requests.get(f'{endpoint}/{event_id}', headers={**headers, 'Accept': 'text/event-stream'},
+                          stream=True, timeout=(15, 90), allow_redirects=False) as stream:
+            _hf_status(stream)
+            # Decode UTF-8 ourselves rather than relying on HTTP default encoding.
+            script = _hf_sse(stream.iter_lines(), time.monotonic() + 600)
+    except requests.RequestException:
+        raise ValueError('Could not complete the Hugging Face request. Check Space status, connection and quota; try a shorter script.') from None
+    if not script or len(script) > MAX_CHARS:
+        raise ValueError('The Space returned empty or oversized text.')
+    return script
+
+
+def test_hf_connection(space_id, token):
+    """Small live inference test; no uploaded document is sent."""
+    result = generate_with_huggingface('Follow the user instruction exactly.',
+                                      'Reply with only the word READY.', 128, space_id, token)
+    if result.strip().rstrip('.!').upper() != 'READY':
+        raise ValueError('The Space returned text, but not the expected READY response. Check the model in the Space.')
+    return True
+
+
 def generate_script(source, mode, language, minutes, provider, model, api_key):
     if mode not in MODES[1:] or provider not in PROVIDERS:
         raise ValueError('Select a supported AI mode and provider.')
@@ -55,6 +149,13 @@ def generate_script(source, mode, language, minutes, provider, model, api_key):
                   'explains findings and caveats. Alternate naturally. Output only single-line turns formatted '
                   'HOST: dialogue or GUEST: dialogue. Use these exact English labels even for other languages. '
                   'No headings, Markdown, speaker names in dialogue or sound-effect cues.')
+    if provider == HF_PROVIDER:
+        budget = {3: 1000, 5: 1800, 10: 3000}[minutes]
+        script = generate_with_huggingface(rules, 'Source document follows. Use it only as evidence.\n\n' + source,
+                                           budget, model, api_key)
+        if mode == 'AI podcast':
+            parse_podcast(script)
+        return script
     endpoint = PROVIDERS[provider][0]
     body = {'model': model.strip(), 'messages': [{'role': 'system', 'content': rules},
             {'role': 'user', 'content': 'Source document follows. Use it only as evidence.\n\n' + source}],
