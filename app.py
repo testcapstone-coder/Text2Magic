@@ -1,9 +1,12 @@
 """Text2Magic — Streamlit interface for Kokoro text-to-speech."""
 import logging
+import os
+import hashlib
 import time
 import streamlit as st
 from documents import extract_document, MAX_PAGES
-from tts import LANGUAGES, SAMPLES, MAX_CHARS, MODEL_ID, SpeechEngine, voice_label
+from tts import LANGUAGES, SAMPLES, MAX_CHARS, MODEL_ID, SpeechEngine, voice_label, generate_dialogue
+from scripts import MODES, PROVIDERS, generate_script, parse_podcast
 
 st.set_page_config(page_title='Text2Magic | AI Voice Studio', page_icon='🎙️', layout='wide')
 logger = logging.getLogger(__name__)
@@ -18,13 +21,29 @@ st.markdown('''<style>
 .hero h1 {font-size: clamp(2rem, 5vw, 3.2rem); margin: .15rem 0; color:#fff; letter-spacing:-1.5px; padding:0;}
 .hero p {color:#d9eff5; font-size:1.07rem; margin:.5rem 0 0;}
 .eyebrow {font-size:.75rem; font-weight:700; letter-spacing:2px; color:#a5e7e4;}
-</style><div class="hero"><div class="eyebrow">AI VOICE STUDIO</div><h1>🎙️ Text2Magic</h1><p>Give your words a voice. Turn text, PDF and Word documents into natural-sounding audio, in seconds or minutes depending on length.</p></div>''', unsafe_allow_html=True)
+</style><div class="hero"><div class="eyebrow">AI DOCUMENT & VOICE STUDIO · V3</div><h1>🎙️ Text2Magic</h1><p>Listen to the original, get an executive briefing, or explore a two-voice AI podcast.</p></div>''', unsafe_allow_html=True)
+
+mode = st.radio('Listening mode', MODES, horizontal=True, help='Full narration preserves your text. AI modes generate a new script from it.')
+mode_descriptions = {
+    MODES[0]: 'Read the cleaned original text without AI rewriting or an API key.',
+    MODES[1]: 'Turn the source into a concise, single-narrator executive briefing.',
+    MODES[2]: 'Turn the source into a conversation between a host and a guest.'}
+st.caption(mode_descriptions[mode])
 
 with st.sidebar:
     st.header('Voice settings')
     language = st.selectbox('Language / accent', list(LANGUAGES))
     code, voices = LANGUAGES[language]
-    voice = st.selectbox('Narrator', voices.split(), format_func=voice_label, key=f'voice_{code}')
+    voice = st.selectbox('Host narrator' if mode == MODES[2] else 'Narrator', voices.split(), format_func=voice_label, key=f'voice_{code}')
+    guest_voice = None
+    speaker_pause = 320
+    if mode == MODES[2]:
+        other_voices = [v for v in voices.split() if v != voice]
+        if other_voices:
+            guest_voice = st.selectbox('Guest narrator', other_voices, format_func=voice_label, key=f'guest_{code}_{voice}')
+            speaker_pause = st.slider('Pause between speakers (ms)', 100, 1000, 320, 20)
+        else:
+            st.warning('This language has only one built-in voice. Select another language for a two-voice podcast.')
     speed = st.slider('Speaking speed', 0.70, 1.40, 1.00, 0.05, format='%.2fx')
     with st.expander('Advanced settings'):
         pause_ms = st.slider('Pause between sections (ms)', 0, 500, 120, 20)
@@ -45,7 +64,28 @@ with st.sidebar:
     st.divider()
     st.caption('Powered by Kokoro-82M · 54 voices · 8 languages · 24 kHz WAV')
     st.markdown('[Model & voice catalogue](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md)')
-    st.caption('Choose the language of your text. This app narrates, not translates.')
+    st.caption('Full narration requires a matching source language. AI modes write the script in the selected narration language.')
+    provider = model = api_key = None
+    minutes = 5
+    consent = False
+    if mode != MODES[0]:
+        st.header('AI script settings')
+        provider = st.selectbox('Script provider', list(PROVIDERS))
+        _, default_model, secret_name = PROVIDERS[provider]
+        model = st.text_input('Model ID', value=default_model, key=f'model_{provider}')
+        configured_key = os.environ.get(secret_name, '')
+        try:
+            configured_key = st.secrets.get(secret_name, configured_key)
+        except (FileNotFoundError, KeyError):
+            pass
+        user_key = st.text_input(f'{provider} API key', type='password', key=f'key_{provider}',
+                                 help='Use your own key. It is held in the session, not written to files by this app.')
+        api_key = user_key.strip() or str(configured_key).strip()
+        st.caption('Using your key.' if user_key.strip() else ('Using the app owner’s configured key.' if api_key else 'Enter an API key to create AI scripts.'))
+        st.markdown('[Get a Groq API key](https://console.groq.com/keys)' if provider == 'Groq' else '[Get an OpenAI API key](https://platform.openai.com/api-keys)')
+        minutes = st.select_slider('Target listening time (minutes)', options=[3, 5, 10], value=5)
+        consent = st.checkbox(f'I agree to send the source text to {provider} to generate the script.', key=f'consent_{provider}')
+        st.caption('Provider charges, quotas and privacy policies apply. Audio synthesis remains on the hosting server.')
 
 if 'script' not in st.session_state:
     st.session_state.script = ''
@@ -58,6 +98,9 @@ def clear_text():
     st.session_state.script = ''
     st.session_state.pop('extraction_info', None)
     st.session_state.pop('audio_result', None)
+    st.session_state.pop('ai_draft_meta', None)
+    st.session_state.pop('ai_draft_saved', None)
+    st.session_state.pop('ai_draft', None)
 
 left, right = st.columns([1.3, 1], gap='large')
 with left:
@@ -99,10 +142,50 @@ with left:
                           placeholder='Paste an article, a story, a speech or your study notes here…')
     st.caption(f'{len(script):,} / {MAX_CHARS:,} characters · {len(script.split()):,} whitespace-separated words')
     if len(script) > MAX_CHARS:
-        st.warning(f'This text exceeds the {MAX_CHARS:,}-character audio limit. Edit it or extract a smaller page range. No text has been truncated.')
+        st.warning(f'This text exceeds the {MAX_CHARS:,}-character source limit. Edit it or extract a smaller page range. No text has been truncated.')
     if script.strip():
         st.download_button('Download cleaned text', script.encode('utf-8'), file_name='text2magic_narration.txt', mime='text/plain', use_container_width=True)
-    generate = st.button('🎙️ Generate audio', type='primary', use_container_width=True, disabled=not script.strip() or len(script) > MAX_CHARS)
+    valid_source = bool(script.strip()) and len(script) <= MAX_CHARS
+    current_meta = (hashlib.sha256(script.encode('utf-8')).hexdigest(), mode, language, provider, model, minutes)
+    narration = script
+    turns = None
+    draft_ready = mode == MODES[0]
+    if mode != MODES[0]:
+        st.subheader('02 · Prepare your AI script')
+        if st.button('Create AI script', type='secondary', use_container_width=True,
+                     disabled=not (valid_source and api_key and model.strip() and consent)):
+            try:
+                with st.spinner('Writing a source-grounded listening script…'):
+                    draft = generate_script(script, mode, language, minutes, provider, model, api_key)
+                st.session_state.ai_draft_saved = draft
+                st.session_state.ai_draft = draft
+                st.session_state.ai_draft_meta = current_meta
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                logger.exception('Script generation failed')
+                st.error('AI script generation failed. Check provider settings and retry.')
+        draft_ready = st.session_state.get('ai_draft_meta') == current_meta
+        if draft_ready:
+            if 'ai_draft' not in st.session_state:
+                st.session_state.ai_draft = st.session_state.get('ai_draft_saved', '')
+            narration = st.text_area('Review and edit the generated script', key='ai_draft', height=300,
+                        help='Verify facts against the source before creating audio. Podcast lines must begin HOST: or GUEST:.')
+            st.session_state.ai_draft_saved = narration
+            st.download_button('Download AI script', narration.encode('utf-8'), file_name='text2magic_script.txt', mime='text/plain')
+            st.caption(f'{len(narration):,} characters · AI-generated text may contain errors. Target duration is approximate.')
+            if mode == MODES[2]:
+                try:
+                    turns = parse_podcast(narration)
+                    st.caption(f'{len(turns)} speaker turns · Speaker labels will not be spoken.')
+                except ValueError as exc:
+                    st.warning(str(exc))
+                    draft_ready = False
+        else:
+            st.info('Create a script using the current source and settings. Changes to the source, mode, model, language or duration require a fresh script.')
+    can_generate = valid_source and draft_ready and bool(narration.strip()) and len(narration) <= MAX_CHARS and (mode != MODES[2] or bool(guest_voice and turns))
+    signature = (mode, narration, code, voice, guest_voice, speed, pause_ms, speaker_pause, current_meta)
+    generate = st.button('🎙️ Generate audio', type='primary', use_container_width=True, disabled=not can_generate)
     st.caption('First use downloads model weights. Long text can take several minutes on shared CPUs.')
 
 if generate:
@@ -114,12 +197,15 @@ if generate:
                 st.write('Loading the speech model and selected voice…')
                 engine = get_engine()
                 progress = st.progress(0.0, text='Synthesizing speech…')
-                result = engine.generate(script, code, voice, speed, pause_ms,
-                    on_progress=lambda value: progress.progress(value, text=f'Synthesizing speech… {value:.0%}'))
+                callback = lambda value: progress.progress(value, text=f'Synthesizing speech… {value:.0%}')
+                if mode == MODES[2]:
+                    result = generate_dialogue(engine, turns, code, voice, guest_voice, speed, pause_ms, speaker_pause, callback)
+                else:
+                    result = engine.generate(narration, code, voice, speed, pause_ms, on_progress=callback)
                 progress.empty()
                 st.session_state.audio_result = dict(data=result.data, duration=result.duration,
                     elapsed=time.monotonic()-start, voice=voice, language=language,
-                    speed=speed, pause_ms=pause_ms, script=script)
+                    speed=speed, pause_ms=pause_ms, script=narration, mode=mode, guest=guest_voice, signature=signature)
                 status.update(label='Audio is ready', state='complete', expanded=False)
             except Exception:
                 logger.exception('Speech synthesis failed')
@@ -127,13 +213,15 @@ if generate:
                 st.error('Unable to generate audio. Check your text language and retry. If this persists, review the server logs and installation instructions.')
 
 with right:
-    st.subheader('02 · Your audio')
+    st.subheader('Your audio')
     saved = st.session_state.get('audio_result')
     if saved:
         with st.container(border=True):
-            st.markdown('**Your narration**')
+            st.markdown(f"**{saved.get('mode', 'Full narration')}**")
             st.caption(f"{saved['language']} · {voice_label(saved['voice'])} · {saved['speed']:.2f}x")
-            if (saved['script'], saved['voice'], saved['speed'], saved['pause_ms']) != (script, voice, speed, pause_ms):
+            if saved.get('guest'):
+                st.caption(f"Guest: {voice_label(saved['guest'])}")
+            if saved.get('signature') != signature:
                 st.info('This is your last generated audio. Generate again to apply the changed text or settings.')
             st.audio(saved['data'], format='audio/wav')
             mins, secs = divmod(round(saved['duration']), 60)
@@ -149,7 +237,7 @@ with right:
             st.write('Paste text or upload a document, choose a narrator and generate your audio. Listen here or save it for later.')
             st.caption('Try a voice preview in the sidebar before generating.')
     with st.expander('About the model and privacy'):
-        st.write(f'Open-weight Hugging Face model: {MODEL_ID}. Inference runs on the server hosting this application; no paid speech API is called. Text and audio are kept in the current session rather than deliberately written to disk by the app. Avoid sensitive text when using a public hosted app.')
+        st.write(f'Open-weight Hugging Face model: {MODEL_ID}. Inference runs on the server hosting this application; no paid speech API is called. Text and audio are kept in the current session rather than deliberately written to disk by the app. For AI modes, source text is sent to the selected external script provider only after consent. Avoid sensitive text when using a public hosted app or third-party provider.')
         st.write('Voice quality varies by language and narrator. English is generally the strongest; French has only one built-in voice.')
 
 st.divider()

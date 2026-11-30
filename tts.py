@@ -140,3 +140,42 @@ class SpeechEngine:
             if lang_code not in self.pipelines:
                 self.pipelines[lang_code] = KPipeline(lang_code=lang_code, repo_id=MODEL_ID, model=self.model)
             return synthesize(self.pipelines[lang_code], text, lang_code, voice, speed, pause_ms, on_progress)
+
+
+def join_wavs(results, pause_ms=320):
+    """Join already encoded turns without re-normalization or audible labels."""
+    if not results or not 0 <= pause_ms <= 1500:
+        raise ValueError('Provide audio turns and a valid speaker pause.')
+    output = io.BytesIO()
+    silence = b'\x00\x00' * round(SAMPLE_RATE * pause_ms / 1000)
+    frames = 0
+    with wave.open(output, 'wb') as writer:
+        writer.setparams((1, 2, SAMPLE_RATE, 0, 'NONE', 'not compressed'))
+        for index, result in enumerate(results):
+            with wave.open(io.BytesIO(result.data), 'rb') as reader:
+                if (reader.getnchannels(), reader.getsampwidth(), reader.getframerate(), reader.getcomptype()) != (1, 2, SAMPLE_RATE, 'NONE'):
+                    raise ValueError('Unexpected audio format for speaker turn.')
+                if index:
+                    writer.writeframes(silence)
+                    frames += len(silence) // 2
+                frames += reader.getnframes()
+                writer.writeframes(reader.readframes(reader.getnframes()))
+    return AudioResult(output.getvalue(), frames / SAMPLE_RATE)
+
+
+def generate_dialogue(engine, turns, lang_code, host_voice, guest_voice, speed=1.0,
+                      pause_ms=120, speaker_pause_ms=320, on_progress=None):
+    if host_voice == guest_voice:
+        raise ValueError('Choose two different voices for the podcast.')
+    if not turns or {speaker for speaker, _ in turns} != {'HOST', 'GUEST'}:
+        raise ValueError('Podcast needs both speakers.')
+    if sum(len(text) for _, text in turns) > MAX_CHARS:
+        raise ValueError('Podcast exceeds the audio character limit.')
+    results = []
+    total = len(turns)
+    for i, (speaker, text) in enumerate(turns):
+        result = engine.generate(text, lang_code, host_voice if speaker == 'HOST' else guest_voice,
+                                 speed, pause_ms,
+                                 on_progress=(lambda value, i=i: on_progress((i + value) / total)) if on_progress else None)
+        results.append(result)
+    return join_wavs(results, speaker_pause_ms)
